@@ -1,0 +1,28 @@
+[package]
+name = "liwebsocketo"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+authors = ["hypengw <hypengwip@gmail.com>"]
+
+[lib]
+name = "liwebsocketo"
+module = "liwebsocketo"
+archive = "liwebsocketo"
+
+[dependencies]
+lihttpto = { version = "0.1.0", pub = true }
+licrypto = { version = "0.1.0" }
+rstd-std = { version = "0.1.2", pub = true }
+
+[dev-dependencies]
+rstd-test = { version = "0.1.2" }
+rstd-nostd = { version = "0.1.2", usage = "link" }
+
+[[test]]
+name = "liwebsocketo-tests"
+sources = ["tests/main.cpp", "tests/handshake.cpp", "tests/message.cpp", "tests/roundtrip.cpp", "tests/session.cpp"]
+link-stdlib = false
+
+[profile.base]
+exceptions = false
+rtti = false

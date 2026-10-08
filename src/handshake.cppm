@@ -1,0 +1,153 @@
+export module liwebsocketo:handshake;
+export import lihttpto;
+export import rstd;
+import licrypto;
+
+using namespace rstd::prelude;
+using namespace rstd::literals;
+
+export namespace liwebsocketo
+{
+enum class HandshakeError
+{
+    Request,
+    Version,
+    Key,
+    Accept,
+    Protocol,
+    Extensions,
+    Header,
+    Upgrade
+};
+
+auto accept_key(ref<str> key) -> String {
+    auto hash = licrypto::Sha1::make();
+    hash.update(key.as_bytes());
+    hash.update("258EAFA5-E914-47DA-95CA-C5AB0DC85B11"_str.as_bytes());
+    auto digest = rstd::move(hash).finalize();
+    return licrypto::base64_encode(digest.as_slice());
+}
+
+auto offered_protocols(const lihttpto::Headers& headers) -> Result<Vec<String>, HandshakeError> {
+    Vec<String> result;
+    for (const auto& field : headers) {
+        if (! field.name.matches("sec-websocket-protocol"_str)) continue;
+        auto tokens = field.value.tokens();
+        if (tokens.is_err()) return Err(HandshakeError::Protocol);
+        for (auto& token : *tokens) {
+            auto text = token.as_str();
+            for (const auto& existing : result)
+                if (existing.as_str() == text) return Err(HandshakeError::Protocol);
+            result.push(rstd::move(token));
+        }
+    }
+    return Ok(rstd::move(result));
+}
+
+class ServerHandshake {
+    lihttpto::Headers headers_;
+    explicit ServerHandshake(lihttpto::Headers headers): headers_(rstd::move(headers)) {}
+
+public:
+    static auto parse(const lihttpto::RequestHead& head, Option<ref<str>> protocol = {})
+        -> Result<ServerHandshake, HandshakeError> {
+        if (head.line.method.as_str() != "GET"_str ||
+            head.line.version != lihttpto::Version::Http11)
+            return Err(HandshakeError::Request);
+        auto version = head.headers.get_unique_text("sec-websocket-version"_str);
+        if (version.is_err() || version->is_none() || (*version)->trim_ascii() != "13"_str)
+            return Err(HandshakeError::Version);
+        auto key = head.headers.get_unique_text("sec-websocket-key"_str);
+        if (key.is_err() || key->is_none()) return Err(HandshakeError::Key);
+        auto text = (*key)->trim_ascii();
+        if (text.len() != usize(24)) return Err(HandshakeError::Key);
+        auto decoded = licrypto::base64_decode(text);
+        if (decoded.is_err() || decoded->len() != usize(16)) return Err(HandshakeError::Key);
+        auto protocols = offered_protocols(head.headers);
+        if (protocols.is_err()) return Err(protocols.unwrap_err());
+        if (protocol.is_some()) {
+            bool found = false;
+            for (const auto& offered : *protocols) found = found || offered.as_str() == *protocol;
+            if (! found) return Err(HandshakeError::Protocol);
+        }
+        lihttpto::Headers headers;
+        headers.add("Sec-WebSocket-Accept"_str, accept_key(text).as_str()).unwrap();
+        if (protocol.is_some()) headers.add("Sec-WebSocket-Protocol"_str, *protocol).unwrap();
+        return Ok(ServerHandshake { rstd::move(headers) });
+    }
+    // Generic Upgrade validation remains owned by Connection.
+    auto prepare(lihttpto::Connection& connection) const
+        -> Result<lihttpto::PreparedUpgrade, HandshakeError> {
+        auto result = connection.prepare_upgrade(
+            lihttpto::UpgradeProtocol::make("websocket"_str).unwrap(), headers_);
+        if (result.is_err()) return Err(HandshakeError::Upgrade);
+        return Ok(rstd::move(result).unwrap());
+    }
+    auto headers() const -> const lihttpto::Headers& { return headers_; }
+};
+
+class ClientHandshake {
+    lihttpto::UpgradeRequest request_;
+    String                   accept_;
+    Vec<String>              protocols_;
+    ClientHandshake(lihttpto::UpgradeRequest request, String accept, Vec<String> protocols)
+        : request_(rstd::move(request)),
+          accept_(rstd::move(accept)),
+          protocols_(rstd::move(protocols)) {}
+
+public:
+    // The connector must supply a fresh, cryptographically random nonce for every
+    // attempt.
+    static auto make(ref<str>          target,
+                     ref<str>          host,
+                     array<u8, 16>     nonce,
+                     lihttpto::Headers headers   = {},
+                     Vec<String>       protocols = {}) -> Result<ClientHandshake, HandshakeError> {
+        for (auto name : array<ref<str>, 5> { "sec-websocket-key"_str,
+                                              "sec-websocket-version"_str,
+                                              "sec-websocket-protocol"_str,
+                                              "sec-websocket-extensions"_str,
+                                              "sec-websocket-accept"_str })
+            if (headers.contains(name)) return Err(HandshakeError::Header);
+        auto key = licrypto::base64_encode(nonce.as_slice());
+        headers.add("Sec-WebSocket-Key"_str, key.as_str()).unwrap();
+        headers.add("Sec-WebSocket-Version"_str, "13"_str).unwrap();
+        String joined;
+        for (const auto& protocol : protocols) {
+            if (lihttpto::HeaderName::make(protocol.as_str()).is_err())
+                return Err(HandshakeError::Protocol);
+            if (! joined.is_empty()) joined.push_str(", "_str);
+            joined.push_str(protocol.as_str());
+        }
+        if (! joined.is_empty())
+            headers.add("Sec-WebSocket-Protocol"_str, joined.as_str()).unwrap();
+        if (offered_protocols(headers).is_err()) return Err(HandshakeError::Protocol);
+        auto request = lihttpto::UpgradeRequest::make(
+            lihttpto::Method::parse("GET"_str).unwrap(),
+            target,
+            host,
+            lihttpto::UpgradeProtocol::make("websocket"_str).unwrap(),
+            headers);
+        if (request.is_err()) return Err(HandshakeError::Upgrade);
+        return Ok(ClientHandshake {
+            rstd::move(request).unwrap(), accept_key(key.as_str()), rstd::move(protocols) });
+    }
+    auto request() const -> const lihttpto::UpgradeRequest& { return request_; }
+    auto validate(const lihttpto::ResponseHead& response) const
+        -> Result<Option<String>, HandshakeError> {
+        if (request_.validate(response).is_err()) return Err(HandshakeError::Upgrade);
+        auto accept = response.headers.get_unique_text("sec-websocket-accept"_str);
+        if (accept.is_err() || accept->is_none() || (*accept)->trim_ascii() != accept_.as_str())
+            return Err(HandshakeError::Accept);
+        if (response.headers.contains("sec-websocket-extensions"_str))
+            return Err(HandshakeError::Extensions);
+        auto protocol = response.headers.get_unique_text("sec-websocket-protocol"_str);
+        if (protocol.is_err()) return Err(HandshakeError::Protocol);
+        if (protocol->is_none()) return Ok<Option<String>>(None());
+        auto selected = (*protocol)->trim_ascii();
+        for (const auto& offered : protocols_)
+            if (selected == offered.as_str()) return Ok(Some(String::make(selected)));
+        return Err(HandshakeError::Protocol);
+    }
+};
+} // namespace liwebsocketo
