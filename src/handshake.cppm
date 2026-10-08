@@ -46,7 +46,9 @@ auto offered_protocols(const lihttpto::Headers& headers) -> Result<Vec<String>, 
 
 class ServerHandshake {
     lihttpto::Headers headers_;
-    explicit ServerHandshake(lihttpto::Headers headers): headers_(rstd::move(headers)) {}
+    Option<String>    protocol_;
+    ServerHandshake(lihttpto::Headers headers, Option<String> protocol)
+        : headers_(rstd::move(headers)), protocol_(rstd::move(protocol)) {}
 
 public:
     static auto parse(const lihttpto::RequestHead& head, Option<ref<str>> protocol = {})
@@ -73,7 +75,9 @@ public:
         lihttpto::Headers headers;
         headers.add("Sec-WebSocket-Accept"_str, accept_key(text).as_str()).unwrap();
         if (protocol.is_some()) headers.add("Sec-WebSocket-Protocol"_str, *protocol).unwrap();
-        return Ok(ServerHandshake { rstd::move(headers) });
+        return Ok(ServerHandshake { rstd::move(headers),
+                                    protocol.is_some() ? Some(String::make(*protocol))
+                                                       : None<String>() });
     }
     // Generic Upgrade validation remains owned by Connection.
     auto prepare(lihttpto::Connection& connection) const
@@ -84,6 +88,7 @@ public:
         return Ok(rstd::move(result).unwrap());
     }
     auto headers() const -> const lihttpto::Headers& { return headers_; }
+    auto protocol() const -> const Option<String>& { return protocol_; }
 };
 
 class ClientHandshake {
