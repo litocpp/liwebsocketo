@@ -86,3 +86,36 @@ TEST(MessageStream, TerminalErrorIsReportedOnceAndDropCancelsPendingReceive) {
     EXPECT_TRUE(runtime.block_on(cancelled_messages(false)));
     EXPECT_TRUE(runtime.block_on(cancelled_messages(true)));
 }
+
+struct ShutdownWire : StreamWire {
+    int* released;
+    ShutdownWire(rstd::sync::Arc<StreamWireState> wire, int& count)
+        : StreamWire { rstd::move(wire) }, released(&count) {}
+    ShutdownWire(ShutdownWire&& other) noexcept
+        : StreamWire(rstd::move(other)), released(rstd::exchange(other.released, nullptr)) {}
+    ~ShutdownWire() {
+        if (released) ++*released;
+    }
+};
+auto shutdown_wait(bool started) -> coro<bool> {
+    auto pair     = rstd::async::CompletionQueue<Bytes>::make().unwrap();
+    auto wire     = rstd::sync::Arc<StreamWireState>::make(rstd::move(pair.get<0>()));
+    int  released = 0;
+    auto connection =
+        WebSocketConnection<ShutdownWire>::start(ShutdownWire(wire.clone(), released), Role::Server)
+            .unwrap();
+    if (started) co_await rstd::async::yield_now();
+    auto waiting = rstd::move(connection).into_shutdown();
+    if (! wire->cancelled) co_return false;
+    (void)co_await rstd::async::timeout(rstd::future::by_ref(waiting), Duration {});
+    auto resumed = rstd::move(waiting);
+    (void)co_await rstd::future::by_ref(resumed);
+    if (released != 1) co_return false;
+    (void)co_await rstd::future::by_ref(resumed);
+    co_return released == 1;
+}
+TEST(WebSocketShutdown, OwnedWaitCanMoveAfterZeroDeadlineAndFinishTwice) {
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    EXPECT_TRUE(runtime.block_on(shutdown_wait(false)));
+    EXPECT_TRUE(runtime.block_on(shutdown_wait(true)));
+}

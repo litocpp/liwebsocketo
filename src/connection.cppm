@@ -32,6 +32,39 @@ struct WebSocketOptions {
 // Transport provides cancellable read/write coroutines and cancel().
 template<class Transport>
 class WebSocketConnection {
+public:
+    class ShutdownWait {
+        using Task = rstd::async::AbortOnDropHandle<void>;
+        Vec<Task>                          tasks_;
+        Option<rstd::async::JoinAll<Task>> joined_;
+
+    public:
+        using Output = empty;
+        ShutdownWait(rstd::async::JoinHandle<void> reader,
+                     rstd::async::JoinHandle<void> writer,
+                     rstd::async::JoinHandle<void> timer)
+            : tasks_(Vec<Task>::with_capacity(usize(3))) {
+            tasks_.push(Task(rstd::move(reader)));
+            tasks_.push(Task(rstd::move(writer)));
+            tasks_.push(Task(rstd::move(timer)));
+        }
+        void abort() {
+            if (tasks_.is_empty()) return;
+            for (auto& task : tasks_) task.abort();
+            joined_ = Some(rstd::async::join_all(rstd::move(tasks_)));
+        }
+        auto poll(mut_ref<ShutdownWait> self, rstd::task::Context& cx) -> rstd::task::Poll<empty> {
+            self->abort();
+            if (self->joined_.is_some()) {
+                if (rstd::future::poll(*self->joined_, cx).is_pending())
+                    return rstd::task::Poll<empty>::Pending();
+                self->joined_ = None();
+            }
+            return rstd::task::Poll<empty>::Ready(empty {});
+        }
+    };
+
+private:
     struct Send {
         liwebsocketo::Message                    message;
         CompletionHandle<WebSocketResult<empty>> completion;
@@ -81,14 +114,14 @@ class WebSocketConnection {
             (void)wake.notifier().notify();
         }
     };
-    Arc<State>                           state_;
-    rstd::async::AbortOnDropHandle<void> reader_, writer_, timer_;
-    Option<String>                       protocol_;
+    Arc<State>     state_;
+    ShutdownWait   tasks_;
+    Option<String> protocol_;
     explicit WebSocketConnection(Arc<State> state, Option<String> protocol)
         : state_(rstd::move(state)),
-          reader_(rstd::async::spawn(read_loop(state_.clone()))),
-          writer_(rstd::async::spawn(write_loop(state_.clone()))),
-          timer_(rstd::async::spawn(timer_loop(state_.clone()))),
+          tasks_(rstd::async::spawn(read_loop(state_.clone())),
+                 rstd::async::spawn(write_loop(state_.clone())),
+                 rstd::async::spawn(timer_loop(state_.clone()))),
           protocol_(rstd::move(protocol)) {}
     template<class T>
     static auto rejected(WebSocketError error) -> Completion<WebSocketResult<T>> {
@@ -379,12 +412,14 @@ public:
     // Await once before destroying a connection when task reclamation must be complete.
     auto shutdown() -> coro<void> {
         cancel();
-        reader_.abort();
-        writer_.abort();
-        timer_.abort();
-        (void)co_await rstd::future::by_ref(reader_);
-        (void)co_await rstd::future::by_ref(writer_);
-        (void)co_await rstd::future::by_ref(timer_);
+        tasks_.abort();
+        (void)co_await rstd::future::by_ref(tasks_);
+    }
+    auto into_shutdown() && -> ShutdownWait {
+        cancel();
+        tasks_.abort();
+        state_.reset();
+        return rstd::move(tasks_);
     }
 };
 } // namespace liwebsocketo
