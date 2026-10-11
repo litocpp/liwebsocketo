@@ -42,6 +42,7 @@ class WebSocketConnection {
         Vec<liwebsocketo::Message>                                       incoming;
         usize                                                            bytes {};
         Option<CompletionHandle<WebSocketResult<liwebsocketo::Message>>> receiving;
+        bool                                                             message_stream {};
         Option<Send>                                                     sending;
         Option<CompletionHandle<WebSocketResult<empty>>>                 writing, closing;
         Fields(Role role, const WebSocketOptions& options)
@@ -94,6 +95,22 @@ class WebSocketConnection {
         auto pair = Completion<WebSocketResult<T>>::make().unwrap();
         (void)pair.template get<1>().complete(Err(error));
         return rstd::move(pair.template get<0>());
+    }
+    static auto receive_from(const Arc<State>& state, bool stream)
+        -> Completion<WebSocketResult<liwebsocketo::Message>> {
+        auto fields = state->fields.lock().unwrap();
+        if (fields->receiving.is_some() || (! stream && fields->message_stream))
+            return rejected<liwebsocketo::Message>(WebSocketError::Busy);
+        if (fields->incoming.is_empty() && fields->terminal.is_some())
+            return rejected<liwebsocketo::Message>(*fields->terminal);
+        auto pair = Completion<WebSocketResult<liwebsocketo::Message>>::make().unwrap();
+        if (! fields->incoming.is_empty()) {
+            auto message = fields->incoming.remove(usize());
+            fields->bytes -= message.data.len();
+            (void)pair.get<1>().complete(Ok(rstd::move(message)));
+        } else
+            fields->receiving = Some(rstd::move(pair.get<1>()));
+        return rstd::move(pair.get<0>());
     }
     static auto read_loop(Arc<State> state) -> coro<void> {
         for (;;) {
@@ -272,19 +289,74 @@ public:
         return rstd::move(pair.get<0>());
     }
     auto receive() -> Completion<WebSocketResult<liwebsocketo::Message>> {
+        return receive_from(state_, false);
+    }
+    class MessageStream {
+        friend class WebSocketConnection;
+        Arc<State>                                                 state_;
+        Option<Completion<WebSocketResult<liwebsocketo::Message>>> pending_;
+        bool                                                       done_ {};
+        bool                                                       owned_ { true };
+        explicit MessageStream(Arc<State> state): state_(rstd::move(state)) {}
+        void release() {
+            if (! owned_) return;
+            owned_                 = false;
+            bool pending           = pending_.is_some();
+            pending_               = None();
+            auto fields            = state_->fields.lock().unwrap();
+            fields->message_stream = false;
+            if (pending) state_->stop(*fields, WebSocketError::Cancelled);
+        }
+
+    public:
+        using Item                          = WebSocketResult<liwebsocketo::Message>;
+        MessageStream(const MessageStream&) = delete;
+        auto operator=(const MessageStream&) -> MessageStream& = delete;
+        MessageStream(MessageStream&& other) noexcept
+            : state_(rstd::move(other.state_)),
+              pending_(other.pending_.take()),
+              done_(other.done_),
+              owned_(rstd::exchange(other.owned_, false)) {}
+        auto operator=(MessageStream&& other) noexcept -> MessageStream& {
+            if (this != &other) {
+                release();
+                state_   = rstd::move(other.state_);
+                pending_ = other.pending_.take();
+                done_    = other.done_;
+                owned_   = rstd::exchange(other.owned_, false);
+            }
+            return *this;
+        }
+        ~MessageStream() { release(); }
+        auto poll_next(mut_ref<MessageStream> self, rstd::task::Context& cx)
+            -> rstd::task::Poll<Option<Item>> {
+            using Poll = rstd::task::Poll<Option<Item>>;
+            if (! self->owned_) rstd::panic { "MessageStream polled after move" };
+            if (self->done_) return Poll::Ready(None());
+            if (self->pending_.is_none()) self->pending_.insert(receive_from(self->state_, true));
+            auto out = rstd::future::poll(*self->pending_, cx);
+            if (out.is_pending()) return Poll::Pending();
+            auto received  = rstd::move(out).take();
+            self->pending_ = None();
+            if (received.is_err()) {
+                self->done_ = true;
+                auto error  = rstd::move(received).unwrap_err();
+                return Poll::Ready(Some(Item(Err(
+                    error.is_canceled() ? WebSocketError::Cancelled : WebSocketError::Transport))));
+            }
+            auto item = rstd::move(received).unwrap();
+            if (item.is_err()) {
+                self->done_ = true;
+                if (item.unwrap_err() == WebSocketError::Closed) return Poll::Ready(None());
+            }
+            return Poll::Ready(Some(rstd::move(item)));
+        }
+    };
+    auto messages() -> WebSocketResult<MessageStream> {
         auto fields = state_->fields.lock().unwrap();
-        if (fields->receiving.is_some())
-            return rejected<liwebsocketo::Message>(WebSocketError::Busy);
-        if (fields->incoming.is_empty() && fields->terminal.is_some())
-            return rejected<liwebsocketo::Message>(*fields->terminal);
-        auto pair = Completion<WebSocketResult<liwebsocketo::Message>>::make().unwrap();
-        if (! fields->incoming.is_empty()) {
-            auto message = fields->incoming.remove(usize());
-            fields->bytes -= message.data.len();
-            (void)pair.get<1>().complete(Ok(rstd::move(message)));
-        } else
-            fields->receiving = Some(rstd::move(pair.get<1>()));
-        return rstd::move(pair.get<0>());
+        if (fields->message_stream || fields->receiving.is_some()) return Err(WebSocketError::Busy);
+        fields->message_stream = true;
+        return Ok(MessageStream(state_.clone()));
     }
     auto close(Bytes payload = {}) -> Completion<WebSocketResult<empty>> {
         auto fields = state_->fields.lock().unwrap();

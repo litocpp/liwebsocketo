@@ -20,7 +20,7 @@ rstd-nostd = { version = "0.1.2", usage = "link" }
 
 [[test]]
 name = "liwebsocketo-tests"
-sources = ["tests/main.cpp", "tests/handshake.cpp", "tests/message.cpp", "tests/roundtrip.cpp", "tests/session.cpp"]
+sources = ["tests/main.cpp", "tests/handshake.cpp", "tests/message.cpp", "tests/roundtrip.cpp", "tests/session.cpp", "tests/stream.cpp"]
 link-stdlib = false
 
 [profile.base]

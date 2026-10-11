@@ -1,0 +1,88 @@
+#include <rstd/test/gtest.hpp>
+import liwebsocketo;
+
+using namespace rstd::prelude;
+using namespace rstd::literals;
+using namespace liwebsocketo;
+using rstd::async::coro;
+using rstd::bytes::Bytes;
+using rstd::time::Duration;
+
+struct StreamWireState {
+    rstd::async::CompletionQueue<Bytes> input;
+    bool                                cancelled {};
+    explicit StreamWireState(rstd::async::CompletionQueue<Bytes> queue): input(rstd::move(queue)) {}
+};
+struct StreamWire {
+    rstd::sync::Arc<StreamWireState> state;
+    auto                             read() -> coro<Result<Bytes, empty>> {
+        auto result = co_await state->input.next();
+        if (result.is_err() || result->is_none()) co_return Err(empty {});
+        co_return Ok(result->take().unwrap());
+    }
+    auto write(Bytes bytes) -> coro<Result<usize, empty>> { co_return Ok(bytes.len()); }
+    void cancel() {
+        state->cancelled = true;
+        state->input.close();
+    }
+};
+using StreamConnection = WebSocketConnection<StreamWire>;
+
+auto messages_roundtrip() -> coro<bool> {
+    auto pair       = rstd::async::CompletionQueue<Bytes>::make().unwrap();
+    auto wire       = rstd::sync::Arc<StreamWireState>::make(rstd::move(pair.get<0>()));
+    auto connection = StreamConnection::start(StreamWire { wire.clone() }, Role::Server).unwrap();
+    auto source     = connection.messages().unwrap();
+    if (connection.messages().is_ok()) co_return false;
+    auto busy = co_await connection.receive();
+    if (busy.is_err() || busy->is_ok() || busy->unwrap_err() != WebSocketError::Busy)
+        co_return false;
+    auto timed = co_await rstd::async::timeout(rstd::stream::next(source), Duration {});
+    if (timed.is_ok() || wire->cancelled) co_return false;
+    auto frame =
+        encode({ Kind::Text, Bytes::make() }, Role::Client, Some(Mask { 1, 2, 3, 4 })).unwrap();
+    if (pair.get<1>().push(rstd::move(frame)).is_err()) co_return false;
+    auto message =
+        co_await rstd::async::timeout(rstd::stream::next(source), Duration::from_secs(u64(2)));
+    if (message.is_err() || message->is_none() || (**message).is_err() ||
+        ! (**message)->data.is_empty())
+        co_return false;
+    auto closing =
+        encode({ Kind::Close, Bytes::make() }, Role::Client, Some(Mask { 1, 2, 3, 4 })).unwrap();
+    if (pair.get<1>().push(rstd::move(closing)).is_err()) co_return false;
+    auto end =
+        co_await rstd::async::timeout(rstd::stream::next(source), Duration::from_secs(u64(2)));
+    bool ok = end.is_ok() && end->is_none() && (co_await rstd::stream::next(source)).is_none();
+    co_await connection.shutdown();
+    co_return ok;
+}
+auto cancelled_messages(bool drop) -> coro<bool> {
+    auto pair       = rstd::async::CompletionQueue<Bytes>::make().unwrap();
+    auto wire       = rstd::sync::Arc<StreamWireState>::make(rstd::move(pair.get<0>()));
+    auto connection = StreamConnection::start(StreamWire { wire.clone() }, Role::Server).unwrap();
+    {
+        auto source = connection.messages().unwrap();
+        if ((co_await rstd::async::timeout(rstd::stream::next(source), Duration {})).is_ok())
+            co_return false;
+        if (! drop) {
+            connection.cancel();
+            auto error = co_await rstd::stream::next(source);
+            if (error.is_none() || error->is_ok() ||
+                error->unwrap_err() != WebSocketError::Cancelled)
+                co_return false;
+            if ((co_await rstd::stream::next(source)).is_some()) co_return false;
+        }
+    }
+    bool ok = wire->cancelled;
+    co_await connection.shutdown();
+    co_return ok;
+}
+TEST(MessageStream, TimeoutRetainsReceiverEmptyMessageAndCloseEndsStream) {
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    EXPECT_TRUE(runtime.block_on(messages_roundtrip()));
+}
+TEST(MessageStream, TerminalErrorIsReportedOnceAndDropCancelsPendingReceive) {
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    EXPECT_TRUE(runtime.block_on(cancelled_messages(false)));
+    EXPECT_TRUE(runtime.block_on(cancelled_messages(true)));
+}
