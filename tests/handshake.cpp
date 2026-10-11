@@ -72,3 +72,19 @@ TEST(Handshake, RejectsUnsolicitedResponseFields) {
             "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: fern.v1, other\r\n"_str })
         EXPECT_TRUE(request.validate(response(fields)).is_err());
 }
+
+TEST(Handshake, PureResponseReusesParsedUpgradeOffer) {
+    auto                         request = client();
+    lihttpto::RequestHeadDecoder decoder;
+    decoder.feed(request.request().bytes().as_slice()).unwrap();
+    auto parsed    = decoder.take().unwrap();
+    auto offer     = lihttpto::UpgradeOffer::parse(parsed).unwrap();
+    auto handshake = ServerHandshake::parse(parsed, Some("fern.v1"_str)).unwrap();
+    auto bytes     = handshake.response(offer).unwrap();
+    auto selected  = rstd::move(lihttpto::MessageHead::parse(bytes.as_slice()).unwrap())
+                         .into_response()
+                         .unwrap();
+    auto protocol  = request.validate(selected).unwrap();
+    ASSERT_TRUE(protocol.is_some());
+    EXPECT_EQ(protocol->as_str(), "fern.v1"_str);
+}

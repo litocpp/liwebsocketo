@@ -79,11 +79,10 @@ public:
                                     protocol.is_some() ? Some(String::make(*protocol))
                                                        : None<String>() });
     }
-    // Generic Upgrade validation remains owned by Connection.
-    auto prepare(lihttpto::Connection& connection) const
-        -> Result<lihttpto::PreparedUpgrade, HandshakeError> {
-        auto result = connection.prepare_upgrade(
-            lihttpto::UpgradeProtocol::make("websocket"_str).unwrap(), headers_);
+    auto response(const lihttpto::UpgradeOffer& offer) const
+        -> Result<rstd::bytes::Bytes, HandshakeError> {
+        auto result =
+            offer.response(lihttpto::UpgradeProtocol::make("websocket"_str).unwrap(), headers_);
         if (result.is_err()) return Err(HandshakeError::Upgrade);
         return Ok(rstd::move(result).unwrap());
     }
