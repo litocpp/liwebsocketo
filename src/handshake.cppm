@@ -44,6 +44,26 @@ auto offered_protocols(const lihttpto::Headers& headers) -> Result<Vec<String>, 
     return Ok(rstd::move(result));
 }
 
+} // namespace liwebsocketo
+
+auto response_protocol(const lihttpto::Headers& headers, ref<str> expected_accept)
+    -> Result<Option<String>, liwebsocketo::HandshakeError> {
+    using liwebsocketo::HandshakeError;
+    auto accept = headers.get_unique_text("sec-websocket-accept"_str);
+    if (accept.is_err() || accept->is_none() || (*accept)->trim_ascii() != expected_accept)
+        return Err(HandshakeError::Accept);
+    if (headers.contains("sec-websocket-extensions"_str)) return Err(HandshakeError::Extensions);
+    auto protocol = headers.get_unique_text("sec-websocket-protocol"_str);
+    if (protocol.is_err()) return Err(HandshakeError::Protocol);
+    if (protocol->is_none()) return Ok<Option<String>>(None());
+    auto selected = (*protocol)->trim_ascii();
+    if (lihttpto::HeaderName::make(selected).is_err()) return Err(HandshakeError::Protocol);
+    return Ok(Some(String::make(selected)));
+}
+
+export namespace liwebsocketo
+{
+
 class ServerHandshake {
     lihttpto::Headers headers_;
     Option<String>    protocol_;
@@ -88,6 +108,16 @@ public:
     }
     auto headers() const -> const lihttpto::Headers& { return headers_; }
     auto protocol() const -> const Option<String>& { return protocol_; }
+    auto validate_response_headers(const lihttpto::Headers& headers) const
+        -> Result<empty, HandshakeError> {
+        auto accept   = headers_.get_unique_text("sec-websocket-accept"_str).unwrap().unwrap();
+        auto selected = response_protocol(headers, accept);
+        if (selected.is_err()) return Err(selected.unwrap_err());
+        if (selected->is_some() != protocol_.is_some() ||
+            (protocol_.is_some() && (**selected).as_str() != protocol_->as_str()))
+            return Err(HandshakeError::Protocol);
+        return Ok(empty {});
+    }
 };
 
 class ClientHandshake {
@@ -140,17 +170,11 @@ public:
     auto validate(const lihttpto::ResponseHead& response) const
         -> Result<Option<String>, HandshakeError> {
         if (request_.validate(response).is_err()) return Err(HandshakeError::Upgrade);
-        auto accept = response.headers.get_unique_text("sec-websocket-accept"_str);
-        if (accept.is_err() || accept->is_none() || (*accept)->trim_ascii() != accept_.as_str())
-            return Err(HandshakeError::Accept);
-        if (response.headers.contains("sec-websocket-extensions"_str))
-            return Err(HandshakeError::Extensions);
-        auto protocol = response.headers.get_unique_text("sec-websocket-protocol"_str);
-        if (protocol.is_err()) return Err(HandshakeError::Protocol);
+        auto protocol = response_protocol(response.headers, accept_.as_str());
+        if (protocol.is_err()) return Err(protocol.unwrap_err());
         if (protocol->is_none()) return Ok<Option<String>>(None());
-        auto selected = (*protocol)->trim_ascii();
         for (const auto& offered : protocols_)
-            if (selected == offered.as_str()) return Ok(Some(String::make(selected)));
+            if ((**protocol).as_str() == offered.as_str()) return Ok(rstd::move(protocol).unwrap());
         return Err(HandshakeError::Protocol);
     }
 };

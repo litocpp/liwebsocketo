@@ -145,13 +145,22 @@ private:
             fields->receiving = Some(rstd::move(pair.get<1>()));
         return rstd::move(pair.get<0>());
     }
+    template<class E>
+    static auto wire_error(const E& error) -> WebSocketError {
+        if constexpr (rstd::mtp::same_as<E, WebSocketError>)
+            return error;
+        else
+            return WebSocketError::Transport;
+    }
     static auto read_loop(Arc<State> state) -> coro<void> {
         for (;;) {
             auto input  = co_await state->wire.read();
             auto fields = state->fields.lock().unwrap();
             if (fields->terminal.is_some()) co_return;
             if (input.is_err() || input->is_empty()) {
-                state->stop(*fields, WebSocketError::Transport);
+                state->stop(*fields,
+                            input.is_err() ? wire_error(input.unwrap_err())
+                                           : WebSocketError::Transport);
                 co_return;
             }
             auto bytes = rstd::move(input).unwrap();
@@ -249,7 +258,9 @@ private:
                 auto written = co_await state->wire.write(rstd::move(chunk));
                 if (written.is_err() || *written != size) {
                     auto fields = state->fields.lock().unwrap();
-                    state->stop(*fields, WebSocketError::Transport);
+                    state->stop(*fields,
+                                written.is_err() ? wire_error(written.unwrap_err())
+                                                 : WebSocketError::Transport);
                     co_return;
                 }
                 frame.bytes.advance(size);

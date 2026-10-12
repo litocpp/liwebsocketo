@@ -88,3 +88,28 @@ TEST(Handshake, PureResponseReusesParsedUpgradeOffer) {
     ASSERT_TRUE(protocol.is_some());
     EXPECT_EQ(protocol->as_str(), "fern.v1"_str);
 }
+
+TEST(Handshake, ServerValidatesFinalHeadersAgainstSelectedHandshake) {
+    auto request = head(
+        "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: fern.v1, other\r\n"_str);
+    auto selected = ServerHandshake::parse(request, Some("fern.v1"_str)).unwrap();
+    auto valid    = response(
+        "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: fern.v1\r\nX-Final: yes\r\n"_str);
+    EXPECT_TRUE(selected.validate_response_headers(valid.headers).is_ok());
+    for (
+        auto fields : array<ref<str>, 7> {
+            "Sec-WebSocket-Protocol: fern.v1\r\n"_str,
+            "Sec-WebSocket-Accept: wrong\r\nSec-WebSocket-Protocol: fern.v1\r\n"_str,
+            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: fern.v1\r\n"_str,
+            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"_str,
+            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: other\r\n"_str,
+            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: fern.v1\r\nSec-WebSocket-Protocol: fern.v1\r\n"_str,
+            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: fern.v1\r\nSec-WebSocket-Extensions: permessage-deflate\r\n"_str }) {
+        auto changed = response(fields);
+        EXPECT_TRUE(selected.validate_response_headers(changed.headers).is_err());
+    }
+    auto none    = ServerHandshake::parse(request).unwrap();
+    auto without = response("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"_str);
+    EXPECT_TRUE(none.validate_response_headers(without.headers).is_ok());
+    EXPECT_TRUE(none.validate_response_headers(valid.headers).is_err());
+}

@@ -119,3 +119,67 @@ TEST(WebSocketShutdown, OwnedWaitCanMoveAfterZeroDeadlineAndFinishTwice) {
     EXPECT_TRUE(runtime.block_on(shutdown_wait(false)));
     EXPECT_TRUE(runtime.block_on(shutdown_wait(true)));
 }
+
+struct ErrorWire {
+    rstd::sync::Arc<StreamWireState> state;
+    WebSocketError                   error;
+    bool                             writing;
+    auto                             read() -> coro<WebSocketResult<Bytes>> {
+        if (! writing) co_return Err(error);
+        auto result = co_await state->input.next();
+        if (result.is_err() || result->is_none()) co_return Err(WebSocketError::Transport);
+        co_return Ok(result->take().unwrap());
+    }
+    auto write(Bytes) -> coro<WebSocketResult<usize>> { co_return Err(error); }
+    void cancel() {
+        state->cancelled = true;
+        state->input.close();
+    }
+};
+auto transport_error(WebSocketError error, bool writing) -> coro<bool> {
+    auto pair       = rstd::async::CompletionQueue<Bytes>::make().unwrap();
+    auto wire       = rstd::sync::Arc<StreamWireState>::make(rstd::move(pair.get<0>()));
+    auto connection = WebSocketConnection<ErrorWire>::start(
+                          ErrorWire { wire.clone(), error, writing }, Role::Server)
+                          .unwrap();
+    bool matched    = false;
+    if (writing) {
+        auto result =
+            co_await connection.send({ Kind::Text, Bytes::copy_from_slice("x"_str.as_bytes()) });
+        matched = result.is_ok() && result->is_err() && result->unwrap_err() == error;
+    } else {
+        auto source = connection.messages().unwrap();
+        auto result = co_await rstd::stream::next(source);
+        matched     = result.is_some() && result->is_err() && result->unwrap_err() == error &&
+                      (co_await rstd::stream::next(source)).is_none();
+    }
+    co_await connection.shutdown();
+    co_return matched && wire->cancelled;
+}
+TEST(MessageStream, PreservesTypedReadAndWriteTransportErrors) {
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    for (auto error : array<WebSocketError, 3> {
+             WebSocketError::Timeout, WebSocketError::Cancelled, WebSocketError::Transport }) {
+        EXPECT_TRUE(runtime.block_on(transport_error(error, false)));
+        EXPECT_TRUE(runtime.block_on(transport_error(error, true)));
+    }
+}
+auto protocol_error() -> coro<bool> {
+    auto pair       = rstd::async::CompletionQueue<Bytes>::make().unwrap();
+    auto wire       = rstd::sync::Arc<StreamWireState>::make(rstd::move(pair.get<0>()));
+    auto connection = StreamConnection::start(StreamWire { wire.clone() }, Role::Server).unwrap();
+    auto source     = connection.messages().unwrap();
+    auto frame =
+        encode({ Kind::Text, Bytes::copy_from_slice("x"_str.as_bytes()) }, Role::Server).unwrap();
+    pair.get<1>().push(rstd::move(frame)).unwrap();
+    auto result  = co_await rstd::stream::next(source);
+    bool matched = result.is_some() && result->is_err() &&
+                   result->unwrap_err() == WebSocketError::Protocol &&
+                   (co_await rstd::stream::next(source)).is_none();
+    co_await connection.shutdown();
+    co_return matched && wire->cancelled;
+}
+TEST(MessageStream, InvalidFrameReportsProtocolErrorOnceThenEndsStream) {
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    EXPECT_TRUE(runtime.block_on(protocol_error()));
+}
