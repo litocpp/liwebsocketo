@@ -10,13 +10,13 @@ module = "liwebsocketo"
 archive = "liwebsocketo"
 
 [dependencies]
-lihttpto = { version = "0.1.0", pub = true }
-licrypto = { version = "0.1.0" }
-rstd-std = { version = "0.1.2", pub = true }
+lihttpto = { version = "0.1.1", pub = true }
+licrypto = { version = "0.1.2" }
+rstd-std = { version = "0.1.9", pub = true }
 
 [dev-dependencies]
-rstd-test = { version = "0.1.2" }
-rstd-nostd = { version = "0.1.2", usage = "link" }
+rstd-test = { version = "0.1.9" }
+rstd-nostd = { version = "0.1.9", usage = "link" }
 
 [[test]]
 name = "liwebsocketo-tests"

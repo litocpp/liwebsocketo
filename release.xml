@@ -1,0 +1,8 @@
+<release version="0.1.0" date="2026-10-20">
+  <description>
+    <ul>
+      <li>Add WebSocket handshakes, messages and connection shutdown.</li>
+      <li>Use lihttpto 0.1.1, licrypto 0.1.2 and rstd 0.1.9.</li>
+    </ul>
+  </description>
+</release>
