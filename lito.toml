@@ -11,7 +11,7 @@ archive = "liwebsocketo"
 
 [dependencies]
 lihttpto = { version = "0.1.1", pub = true }
-licrypto = { version = "0.1.2" }
+licrypto = { version = "0.2.0", pub = true }
 rstd-std = { version = "0.1.9", pub = true }
 
 [dev-dependencies]
