@@ -27,40 +27,66 @@ struct WebSocketOptions {
     liwebsocketo::Limits limits;
     usize                receive_messages { 16 };
     usize                receive_bytes { 1048576 };
+    // Retains the receive slot and budget until release_received().
+    bool                 retain_received {};
     rstd::time::Duration close_timeout { rstd::time::Duration::from_secs(u64(5)) };
 };
 // Transport provides cancellable read/write coroutines and cancel().
 template<class Transport>
 class WebSocketConnection {
+    struct TaskFields {
+        Vec<rstd::async::JoinHandle<void>> tasks;
+        usize                              joined;
+        bool                               started {}, stopped {};
+    };
+    struct TaskState {
+        rstd::sync::Mutex<TaskFields> fields { TaskFields {} };
+        rstd::async::Mutex<empty>     gate { empty {} };
+    };
+    static void stop_tasks(const Arc<TaskState>& state) {
+        auto f     = state->fields.lock().unwrap();
+        f->stopped = true;
+        for (usize i = f->joined; i < f->tasks.len(); ++i) f->tasks[i].abort();
+    }
+    static auto join_tasks(Arc<TaskState> state) -> coro<void> {
+        auto gate = co_await state->gate.lock();
+        for (;;) {
+            auto task = [&]() -> rstd::async::JoinHandle<void>* {
+                auto f = state->fields.lock().unwrap();
+                if (f->joined == f->tasks.len()) {
+                    f->tasks.clear();
+                    f->joined = usize();
+                    return nullptr;
+                }
+                return &f->tasks[f->joined];
+            }();
+            if (! task) co_return;
+            (void)co_await rstd::future::by_ref(*task);
+            ++state->fields.lock().unwrap()->joined;
+        }
+    }
+
 public:
     class ShutdownWait {
-        using Task = rstd::async::AbortOnDropHandle<void>;
-        Vec<Task>                          tasks_;
-        Option<rstd::async::JoinAll<Task>> joined_;
+        Arc<TaskState>                      state_;
+        Option<typename coro<void>::Future> waiting_;
+        bool                                done_ {};
+        friend class WebSocketConnection;
+        explicit ShutdownWait(Arc<TaskState> state): state_(rstd::move(state)) {}
 
     public:
         using Output = empty;
-        ShutdownWait(rstd::async::JoinHandle<void> reader,
-                     rstd::async::JoinHandle<void> writer,
-                     rstd::async::JoinHandle<void> timer)
-            : tasks_(Vec<Task>::with_capacity(usize(3))) {
-            tasks_.push(Task(rstd::move(reader)));
-            tasks_.push(Task(rstd::move(writer)));
-            tasks_.push(Task(rstd::move(timer)));
-        }
-        void abort() {
-            if (tasks_.is_empty()) return;
-            for (auto& task : tasks_) task.abort();
-            joined_ = Some(rstd::async::join_all(rstd::move(tasks_)));
-        }
+        void abort() { stop_tasks(state_); }
         auto poll(mut_ref<ShutdownWait> self, rstd::task::Context& cx) -> rstd::task::Poll<empty> {
+            using Poll = rstd::task::Poll<empty>;
+            if (self->done_) return Poll::Ready(empty {});
             self->abort();
-            if (self->joined_.is_some()) {
-                if (rstd::future::poll(*self->joined_, cx).is_pending())
-                    return rstd::task::Poll<empty>::Pending();
-                self->joined_ = None();
-            }
-            return rstd::task::Poll<empty>::Ready(empty {});
+            if (self->waiting_.is_none())
+                self->waiting_ = Some(join_tasks(self->state_.clone()).into_future());
+            if (rstd::future::poll(*self->waiting_, cx).is_pending()) return Poll::Pending();
+            self->waiting_ = None();
+            self->done_    = true;
+            return Poll::Ready(empty {});
         }
     };
 
@@ -70,10 +96,11 @@ private:
         CompletionHandle<WebSocketResult<empty>> completion;
     };
     struct Fields {
-        liwebsocketo::Session                                            session;
-        Option<WebSocketError>                                           terminal;
-        Vec<liwebsocketo::Message>                                       incoming;
-        usize                                                            bytes {};
+        liwebsocketo::Session      session;
+        Option<WebSocketError>     terminal;
+        Vec<liwebsocketo::Message> incoming;
+        usize                      bytes {}, retained_bytes {}, retained_messages {};
+        Option<LimitViolation>     limit;
         Option<CompletionHandle<WebSocketResult<liwebsocketo::Message>>> receiving;
         bool                                                             message_stream {};
         Option<Send>                                                     sending;
@@ -110,19 +137,18 @@ private:
                 fields.incoming.clear();
                 fields.bytes = {};
             }
-            wire.cancel();
+            if constexpr (requires { wire.finish(); }) {
+                if (error != WebSocketError::Closed || wire.finish().is_err()) wire.cancel();
+            } else
+                wire.cancel();
             (void)wake.notifier().notify();
         }
     };
     Arc<State>     state_;
-    ShutdownWait   tasks_;
+    Arc<TaskState> tasks_ { Arc<TaskState>::make() };
     Option<String> protocol_;
     explicit WebSocketConnection(Arc<State> state, Option<String> protocol)
-        : state_(rstd::move(state)),
-          tasks_(rstd::async::spawn(read_loop(state_.clone())),
-                 rstd::async::spawn(write_loop(state_.clone())),
-                 rstd::async::spawn(timer_loop(state_.clone()))),
-          protocol_(rstd::move(protocol)) {}
+        : state_(rstd::move(state)), protocol_(rstd::move(protocol)) {}
     template<class T>
     static auto rejected(WebSocketError error) -> Completion<WebSocketResult<T>> {
         auto pair = Completion<WebSocketResult<T>>::make().unwrap();
@@ -132,14 +158,19 @@ private:
     static auto receive_from(const Arc<State>& state, bool stream)
         -> Completion<WebSocketResult<liwebsocketo::Message>> {
         auto fields = state->fields.lock().unwrap();
-        if (fields->receiving.is_some() || (! stream && fields->message_stream))
+        if (fields->receiving.is_some() || fields->retained_messages > usize() ||
+            (! stream && fields->message_stream))
             return rejected<liwebsocketo::Message>(WebSocketError::Busy);
         if (fields->incoming.is_empty() && fields->terminal.is_some())
             return rejected<liwebsocketo::Message>(*fields->terminal);
         auto pair = Completion<WebSocketResult<liwebsocketo::Message>>::make().unwrap();
         if (! fields->incoming.is_empty()) {
             auto message = fields->incoming.remove(usize());
-            fields->bytes -= message.data.len();
+            if (state->options.retain_received) {
+                fields->retained_bytes += message.data.len();
+                ++fields->retained_messages;
+            } else
+                fields->bytes -= message.data.len();
             (void)pair.get<1>().complete(Ok(rstd::move(message)));
         } else
             fields->receiving = Some(rstd::move(pair.get<1>()));
@@ -167,6 +198,7 @@ private:
             while (! bytes.is_empty()) {
                 auto next = fields->session.receive(bytes.as_slice());
                 if (next.is_err()) {
+                    fields->limit = fields->session.limit_violation();
                     state->stop(*fields,
                                 next.unwrap_err() == liwebsocketo::SessionError::Timeout
                                     ? WebSocketError::Timeout
@@ -178,7 +210,30 @@ private:
                     next->message.is_some() && next->message->kind == liwebsocketo::Kind::Close;
                 if (next->message.is_some() && ! peer_close) {
                     auto message = next->message.take().unwrap();
+                    if ((state->options.retain_received || fields->receiving.is_none()) &&
+                        (fields->incoming.len() + fields->retained_messages >=
+                             state->options.receive_messages ||
+                         message.data.len() > state->options.receive_bytes - fields->bytes)) {
+                        bool count    = fields->incoming.len() + fields->retained_messages >=
+                                        state->options.receive_messages;
+                        fields->limit = Some(LimitViolation {
+                            count ? LimitKind::ReceiveMessages : LimitKind::ReceiveBytes,
+                            u64((count ? state->options.receive_messages
+                                       : state->options.receive_bytes)
+                                    .to_primitive()),
+                            u64((count
+                                     ? fields->incoming.len() + fields->retained_messages + usize(1)
+                                     : fields->bytes + message.data.len())
+                                    .to_primitive()) });
+                        state->stop(*fields, WebSocketError::Overflow);
+                        co_return;
+                    }
                     if (fields->receiving.is_some()) {
+                        if (state->options.retain_received) {
+                            fields->bytes += message.data.len();
+                            fields->retained_bytes += message.data.len();
+                            ++fields->retained_messages;
+                        }
                         auto waiter = fields->receiving.take().unwrap();
                         if (waiter.is_closed()) {
                             state->stop(*fields, WebSocketError::Cancelled);
@@ -189,11 +244,6 @@ private:
                             co_return;
                         }
                     } else {
-                        if (fields->incoming.len() >= state->options.receive_messages ||
-                            message.data.len() > state->options.receive_bytes - fields->bytes) {
-                            state->stop(*fields, WebSocketError::Overflow);
-                            co_return;
-                        }
                         fields->bytes += message.data.len();
                         fields->incoming.push(rstd::move(message));
                     }
@@ -307,7 +357,7 @@ public:
     WebSocketConnection(WebSocketConnection&&) noexcept                = default;
     ~WebSocketConnection() { cancel(); }
     static auto
-    start(Transport wire, Role role, WebSocketOptions options = {}, Option<String> protocol = {})
+    prepare(Transport wire, Role role, WebSocketOptions options = {}, Option<String> protocol = {})
         -> WebSocketResult<WebSocketConnection> {
         if (options.receive_messages == usize() || options.receive_bytes == usize())
             return Err(WebSocketError::Protocol);
@@ -316,7 +366,56 @@ public:
         auto state = Arc<State>::make(rstd::move(wire), role, options, rstd::move(wake).unwrap());
         return Ok(WebSocketConnection(rstd::move(state), rstd::move(protocol)));
     }
+    auto launch(rstd::async::RuntimeHandle runtime) -> WebSocketResult<empty> {
+        if (state_->fields.lock().unwrap()->terminal.is_some()) return Err(WebSocketError::Closed);
+        auto f = tasks_->fields.lock().unwrap();
+        if (f->stopped) return Err(WebSocketError::Closed);
+        if (f->started) return Err(WebSocketError::Busy);
+        f->started = true;
+        f->tasks.push(runtime.spawn(read_loop(state_.clone())));
+        f->tasks.push(runtime.spawn(write_loop(state_.clone())));
+        f->tasks.push(runtime.spawn(timer_loop(state_.clone())));
+        return Ok(empty {});
+    }
+    static auto
+    start(Transport wire, Role role, WebSocketOptions options = {}, Option<String> protocol = {})
+        -> WebSocketResult<WebSocketConnection> {
+        auto prepared = prepare(rstd::move(wire), role, options, rstd::move(protocol));
+        if (prepared.is_err()) return prepared;
+        auto connection = rstd::move(prepared).unwrap();
+        auto f          = connection.tasks_->fields.lock().unwrap();
+        f->started      = true;
+        f->tasks.push(rstd::async::spawn(read_loop(connection.state_.clone())));
+        f->tasks.push(rstd::async::spawn(write_loop(connection.state_.clone())));
+        f->tasks.push(rstd::async::spawn(timer_loop(connection.state_.clone())));
+        return Ok(rstd::move(connection));
+    }
     auto protocol() const -> const Option<String>& { return protocol_; }
+    auto terminal() const -> Option<WebSocketError> {
+        return state_->fields.lock().unwrap()->terminal;
+    }
+    auto protocol_error() const -> Option<MessageError> {
+        return state_->fields.lock().unwrap()->session.protocol_error();
+    }
+    auto limit_violation() const -> Option<LimitViolation> {
+        return state_->fields.lock().unwrap()->limit;
+    }
+    auto has_messages() const -> bool {
+        auto f = state_->fields.lock().unwrap();
+        return ! f->incoming.is_empty() || f->retained_messages > usize();
+    }
+    void discard_received() const {
+        auto f = state_->fields.lock().unwrap();
+        f->incoming.clear();
+        f->bytes = f->retained_bytes;
+    }
+    void release_received() const {
+        auto f = state_->fields.lock().unwrap();
+        if (f->retained_messages == usize()) return;
+        f->bytes          = f->bytes >= f->retained_bytes ? f->bytes - f->retained_bytes : usize();
+        f->retained_bytes = {};
+        f->retained_messages = {};
+    }
     auto send(liwebsocketo::Message message) -> Completion<WebSocketResult<empty>> {
         auto fields = state_->fields.lock().unwrap();
         if (fields->terminal.is_some()) return rejected<empty>(*fields->terminal);
@@ -334,6 +433,10 @@ public:
     }
     auto receive() -> Completion<WebSocketResult<liwebsocketo::Message>> {
         return receive_from(state_, false);
+    }
+    auto has_receiver() const -> bool {
+        auto fields = state_->fields.lock().unwrap();
+        return fields->receiving.is_some() || fields->message_stream;
     }
     class MessageStream {
         friend class WebSocketConnection;
@@ -420,17 +523,16 @@ public:
         auto fields = state_->fields.lock().unwrap();
         state_->stop(*fields, WebSocketError::Cancelled);
     }
-    // Await once before destroying a connection when task reclamation must be complete.
     auto shutdown() -> coro<void> {
         cancel();
-        tasks_.abort();
-        (void)co_await rstd::future::by_ref(tasks_);
+        stop_tasks(tasks_);
+        return join_tasks(tasks_.clone());
     }
     auto into_shutdown() && -> ShutdownWait {
         cancel();
-        tasks_.abort();
+        stop_tasks(tasks_);
         state_.reset();
-        return rstd::move(tasks_);
+        return ShutdownWait(tasks_.clone());
     }
 };
 } // namespace liwebsocketo

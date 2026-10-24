@@ -11,11 +11,13 @@ using rstd::time::Duration;
 struct StreamWireState {
     rstd::async::CompletionQueue<Bytes> input;
     bool                                cancelled {};
+    usize                               reads;
     explicit StreamWireState(rstd::async::CompletionQueue<Bytes> queue): input(rstd::move(queue)) {}
 };
 struct StreamWire {
     rstd::sync::Arc<StreamWireState> state;
     auto                             read() -> coro<Result<Bytes, empty>> {
+        ++state->reads;
         auto result = co_await state->input.next();
         if (result.is_err() || result->is_none()) co_return Err(empty {});
         co_return Ok(result->take().unwrap());
@@ -118,6 +120,27 @@ TEST(WebSocketShutdown, OwnedWaitCanMoveAfterZeroDeadlineAndFinishTwice) {
     auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
     EXPECT_TRUE(runtime.block_on(shutdown_wait(false)));
     EXPECT_TRUE(runtime.block_on(shutdown_wait(true)));
+}
+TEST(WebSocketShutdown, PreparedConnectionDoesNotRunBeforeLaunchAndCanRewaitShutdown) {
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    auto test    = [&]() -> coro<bool> {
+        auto pair = rstd::async::CompletionQueue<Bytes>::make().unwrap();
+        auto wire = rstd::sync::Arc<StreamWireState>::make(rstd::move(pair.get<0>()));
+        auto connection =
+            StreamConnection::prepare(StreamWire { wire.clone() }, Role::Server).unwrap();
+        co_await rstd::async::yield_now();
+        if (wire->reads != usize()) co_return false;
+        if (connection.launch(runtime.handle()).is_err()) co_return false;
+        if (connection.launch(runtime.handle()).unwrap_err() != WebSocketError::Busy)
+            co_return false;
+        co_await rstd::async::yield_now();
+        if (wire->reads != usize(1)) co_return false;
+        (void)co_await rstd::async::timeout(connection.shutdown().into_future(), Duration {});
+        co_await connection.shutdown();
+        co_await connection.shutdown();
+        co_return wire->cancelled;
+    };
+    EXPECT_TRUE(runtime.block_on(test()));
 }
 
 struct ErrorWire {

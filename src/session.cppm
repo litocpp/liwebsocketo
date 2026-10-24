@@ -74,6 +74,7 @@ public:
     Session(const Session&)                    = delete;
     auto operator=(const Session&) -> Session& = delete;
     auto state() const -> SessionState { return state_; }
+    auto limit_violation() const -> Option<LimitViolation> { return decoder_.limit_violation(); }
     auto protocol_error() const -> Option<MessageError> { return protocol_error_; }
     void fail() {
         state_   = SessionState::Failed;

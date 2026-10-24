@@ -33,6 +33,17 @@ struct Limits {
     usize frame_bytes { 65536 };
     usize message_bytes { 1048576 };
 };
+enum class LimitKind
+{
+    Frame,
+    Message,
+    ReceiveMessages,
+    ReceiveBytes
+};
+struct LimitViolation {
+    LimitKind kind;
+    u64       maximum, observed;
+};
 struct Message {
     Kind               kind;
     rstd::bytes::Bytes data;
@@ -56,16 +67,17 @@ auto valid_close(slice<u8> bytes) -> bool {
 }
 
 class Decoder {
-    Role                 role_;
-    Limits               limits_;
-    rstd::uint8_t        header_[14] {};
-    unsigned             have_ {}, need_ { 2 }, opcode_ {};
-    bool                 fin_ {}, masked_ {}, payload_ {}, closed_ {};
-    rstd::uint64_t       length_ {}, read_ {};
-    unsigned             mask_at_ {};
-    Option<Kind>         fragmented_;
-    Option<MessageError> failure_;
-    Vec<u8>              data_, control_;
+    Role                   role_;
+    Limits                 limits_;
+    rstd::uint8_t          header_[14] {};
+    unsigned               have_ {}, need_ { 2 }, opcode_ {};
+    bool                   fin_ {}, masked_ {}, payload_ {}, closed_ {};
+    rstd::uint64_t         length_ {}, read_ {};
+    unsigned               mask_at_ {};
+    Option<Kind>           fragmented_;
+    Option<MessageError>   failure_;
+    Option<LimitViolation> limit_;
+    Vec<u8>                data_, control_;
 
     auto fail(MessageError error) -> Result<Progress, MessageError> {
         failure_ = Some(error);
@@ -88,12 +100,20 @@ class Decoder {
             (code == 127 && (length_ < 65536 || (header_[2] & 128))))
             return Some(MessageError::Length);
         if (opcode_ >= 8 && (! fin_ || length_ > 125)) return Some(MessageError::Header);
-        if (length_ > limits_.frame_bytes.to_primitive()) return Some(MessageError::TooLarge);
+        if (length_ > limits_.frame_bytes.to_primitive()) {
+            limit_ = Some(LimitViolation {
+                LimitKind::Frame, u64(limits_.frame_bytes.to_primitive()), u64(length_) });
+            return Some(MessageError::TooLarge);
+        }
         if (opcode_ < 8) {
             if ((opcode_ == 0) != fragmented_.is_some()) return Some(MessageError::Fragment);
             if (length_ > limits_.message_bytes.to_primitive() ||
-                data_.len().to_primitive() > limits_.message_bytes.to_primitive() - length_)
+                data_.len().to_primitive() > limits_.message_bytes.to_primitive() - length_) {
+                limit_ = Some(LimitViolation { LimitKind::Message,
+                                               u64(limits_.message_bytes.to_primitive()),
+                                               u64(data_.len().to_primitive()) + u64(length_) });
                 return Some(MessageError::TooLarge);
+            }
             if (opcode_ != 0) fragmented_ = Some(opcode_ == 1 ? Kind::Text : Kind::Binary);
         }
         mask_at_ = 2 + extra;
@@ -104,6 +124,7 @@ class Decoder {
 
 public:
     explicit Decoder(Role role, Limits limits = {}): role_(role), limits_(limits) {}
+    auto limit_violation() const -> Option<LimitViolation> { return limit_; }
     auto feed(slice<u8> input) -> Result<Progress, MessageError> {
         if (failure_.is_some()) return Err(*failure_);
         if (closed_) return Err(MessageError::Closed);
@@ -165,19 +186,26 @@ public:
     }
 };
 
-// Client masking keys must be unpredictable and fresh for each frame.
-auto encode(const Message& message, Role role, Option<Mask> mask = {}, Limits limits = {})
-    -> Result<rstd::bytes::Bytes, MessageError> {
+auto validate_message(const Message& message, Limits limits = {}) -> Result<empty, MessageError> {
     auto bytes = message.data.as_slice();
     bool control =
         message.kind == Kind::Close || message.kind == Kind::Ping || message.kind == Kind::Pong;
-    if ((role == Role::Client) != mask.is_some()) return Err(MessageError::Mask);
     if (bytes.len() > limits.frame_bytes || (! control && bytes.len() > limits.message_bytes))
         return Err(MessageError::TooLarge);
     if (control && bytes.len() > usize(125)) return Err(MessageError::TooLarge);
     if (message.kind == Kind::Text && rstd::str_::from_utf8(bytes).is_err())
         return Err(MessageError::Utf8);
     if (message.kind == Kind::Close && ! valid_close(bytes)) return Err(MessageError::Close);
+    return Ok(empty {});
+}
+
+// Client masking keys must be unpredictable and fresh for each frame.
+auto encode(const Message& message, Role role, Option<Mask> mask = {}, Limits limits = {})
+    -> Result<rstd::bytes::Bytes, MessageError> {
+    if ((role == Role::Client) != mask.is_some()) return Err(MessageError::Mask);
+    auto valid = validate_message(message, limits);
+    if (valid.is_err()) return Err(valid.unwrap_err());
+    auto     bytes  = message.data.as_slice();
     unsigned opcode = message.kind == Kind::Text     ? 1
                       : message.kind == Kind::Binary ? 2
                       : message.kind == Kind::Close  ? 8

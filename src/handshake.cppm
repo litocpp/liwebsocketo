@@ -130,6 +130,23 @@ public:
     }
 };
 
+auto validate_client_handshake(const lihttpto::Headers& headers, const Vec<String>& protocols)
+    -> Result<empty, HandshakeError> {
+    if (lihttpto::validate_upgrade_headers(headers).is_err()) return Err(HandshakeError::Upgrade());
+    for (auto name : array<ref<str>, 5> { "sec-websocket-key"_str,
+                                          "sec-websocket-version"_str,
+                                          "sec-websocket-protocol"_str,
+                                          "sec-websocket-extensions"_str,
+                                          "sec-websocket-accept"_str })
+        if (headers.contains(name)) return Err(HandshakeError::Header());
+    for (usize i {}; i < protocols.len(); ++i) {
+        if (lihttpto::HeaderName::make(protocols[i].as_str()).is_err())
+            return Err(HandshakeError::Protocol());
+        for (usize j {}; j < i; ++j)
+            if (protocols[i] == protocols[j]) return Err(HandshakeError::Protocol());
+    }
+    return Ok(empty {});
+}
 class ClientHandshake {
     lihttpto::UpgradeRequest request_;
     String                   accept_;
@@ -147,25 +164,18 @@ public:
                      array<u8, 16>     nonce,
                      lihttpto::Headers headers   = {},
                      Vec<String>       protocols = {}) -> Result<ClientHandshake, HandshakeError> {
-        for (auto name : array<ref<str>, 5> { "sec-websocket-key"_str,
-                                              "sec-websocket-version"_str,
-                                              "sec-websocket-protocol"_str,
-                                              "sec-websocket-extensions"_str,
-                                              "sec-websocket-accept"_str })
-            if (headers.contains(name)) return Err(HandshakeError::Header());
+        auto valid = validate_client_handshake(headers, protocols);
+        if (valid.is_err()) return Err(valid.unwrap_err());
         auto key = licrypto::base64_encode(nonce.as_slice());
         headers.add("Sec-WebSocket-Key"_str, key.as_str()).unwrap();
         headers.add("Sec-WebSocket-Version"_str, "13"_str).unwrap();
         String joined;
         for (const auto& protocol : protocols) {
-            if (lihttpto::HeaderName::make(protocol.as_str()).is_err())
-                return Err(HandshakeError::Protocol());
             if (! joined.is_empty()) joined.push_str(", "_str);
             joined.push_str(protocol.as_str());
         }
         if (! joined.is_empty())
             headers.add("Sec-WebSocket-Protocol"_str, joined.as_str()).unwrap();
-        if (offered_protocols(headers).is_err()) return Err(HandshakeError::Protocol());
         auto request = lihttpto::UpgradeRequest::make(
             lihttpto::Method::parse("GET"_str).unwrap(),
             target,

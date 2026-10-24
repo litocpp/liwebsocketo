@@ -67,10 +67,18 @@ TEST(Message, BoundsFramesAndAccumulatedMessagesBeforePayload) {
     Decoder decoder(Role::Client, Limits { usize(8), usize(8) });
     EXPECT_TRUE(decoder.feed(bytes({ 0x82, 0x09 }).as_slice()).unwrap_err() ==
                 MessageError::TooLarge);
+    ASSERT_TRUE(decoder.limit_violation().is_some());
+    EXPECT_EQ(decoder.limit_violation()->kind, LimitKind::Frame);
+    EXPECT_EQ(decoder.limit_violation()->maximum, u64(8));
+    EXPECT_EQ(decoder.limit_violation()->observed, u64(9));
     Decoder fragmented(Role::Client, Limits { usize(8), usize(8) });
     EXPECT_TRUE(fragmented.feed(bytes({ 0x02, 0x05, 1, 2, 3, 4, 5 }).as_slice()).is_ok());
     EXPECT_TRUE(fragmented.feed(bytes({ 0x80, 0x04 }).as_slice()).unwrap_err() ==
                 MessageError::TooLarge);
+    ASSERT_TRUE(fragmented.limit_violation().is_some());
+    EXPECT_EQ(fragmented.limit_violation()->kind, LimitKind::Message);
+    EXPECT_EQ(fragmented.limit_violation()->maximum, u64(8));
+    EXPECT_EQ(fragmented.limit_violation()->observed, u64(9));
     Decoder large(Role::Client);
     EXPECT_TRUE(
         large.feed(bytes({ 0x82, 0x7f, 0x80, 0, 0, 0, 0, 0, 0, 0 }).as_slice()).unwrap_err() ==
