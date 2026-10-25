@@ -7,6 +7,7 @@ using namespace liwebsocketo;
 using rstd::async::coro;
 using rstd::bytes::Bytes;
 using rstd::time::Duration;
+using rstd::sync::Arc;
 
 struct StreamWireState {
     rstd::async::CompletionQueue<Bytes> input;
@@ -205,4 +206,104 @@ auto protocol_error() -> coro<bool> {
 TEST(MessageStream, InvalidFrameReportsProtocolErrorOnceThenEndsStream) {
     auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
     EXPECT_TRUE(runtime.block_on(protocol_error()));
+}
+
+auto receive_window(int mode, int finish) -> coro<bool> {
+    auto             pair = rstd::async::CompletionQueue<Bytes>::make().unwrap();
+    auto             wire = Arc<StreamWireState>::make(rstd::move(pair.get<0>()));
+    WebSocketOptions options;
+    options.retain_received  = true;
+    options.receive_messages = usize(mode ? 16 : 1);
+    options.receive_bytes    = usize(mode == 1 ? 3 : 2);
+    auto connection =
+        StreamConnection::start(StreamWire { wire.clone() }, Role::Server, options).unwrap();
+    auto frame = encode({ Kind::Text, Bytes::copy_from_slice("ab"_str.as_bytes()) },
+                        Role::Client,
+                        Some(Mask { 1, 2, 3, 4 }))
+                     .unwrap();
+    auto first = connection.receive();
+    pair.get<1>().push(frame.clone()).unwrap();
+    auto received = co_await first;
+    if (received.is_err() || received->is_err()) co_return false;
+    pair.get<1>().push(frame.clone()).unwrap();
+    pair.get<1>().push(frame.clone()).unwrap();
+    for (int i {}; i < 4; ++i) co_await rstd::async::yield_now();
+    if (connection.terminal().is_some() || wire->cancelled) co_return false;
+    auto reads = wire->reads;
+    if (reads != usize(mode == 1 ? 2 : 1)) co_return false;
+    if (finish == 1) {
+        connection.cancel();
+        connection.release_received();
+        auto terminal = co_await connection.receive();
+        bool ok       = terminal.is_ok() && terminal->is_err() &&
+                        terminal->unwrap_err() == WebSocketError::Cancelled;
+        co_await connection.shutdown();
+        co_return ok && wire->cancelled;
+    }
+    if (finish == 2) {
+        auto closing = connection.close();
+        pair.get<1>()
+            .push(encode({ Kind::Close, Bytes::make() }, Role::Client, Some(Mask { 1, 2, 3, 4 }))
+                      .unwrap())
+            .unwrap();
+        auto done = co_await rstd::async::timeout(rstd::future::by_ref(closing),
+                                                  Duration::from_secs(u64(2)));
+        bool ok   = done.is_ok() && done->is_ok() && (**done).is_ok();
+        connection.release_received();
+        co_await connection.shutdown();
+        co_return ok;
+    }
+    for (int i {}; i < 2; ++i) {
+        connection.release_received();
+        auto next = connection.receive();
+        auto done =
+            co_await rstd::async::timeout(rstd::future::by_ref(next), Duration::from_secs(u64(2)));
+        if (done.is_err() || done->is_err() || (**done).is_err() ||
+            (**done)->data.as_slice() != "ab"_str.as_bytes())
+            co_return false;
+    }
+    connection.release_received();
+    bool ok = connection.terminal().is_none();
+    co_await connection.shutdown();
+    co_return ok;
+}
+TEST(WebSocketWindow, SlowConsumerWaitsForCountAndByteCapacity) {
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    for (int mode {}; mode < 3; ++mode) EXPECT_TRUE(runtime.block_on(receive_window(mode, 0)));
+}
+TEST(WebSocketWindow, CancelAndCloseWakeTheCapacityWait) {
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    EXPECT_TRUE(runtime.block_on(receive_window(0, 1)));
+    EXPECT_TRUE(runtime.block_on(receive_window(1, 1)));
+    EXPECT_TRUE(runtime.block_on(receive_window(0, 2)));
+}
+TEST(WebSocketWindow, ImpossibleMessageAndExplicitFailReportTheirLimits) {
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    auto test    = [&]() -> coro<bool> {
+        for (bool fail : array<bool, 2> { false, true }) {
+            auto             pair = rstd::async::CompletionQueue<Bytes>::make().unwrap();
+            auto             wire = Arc<StreamWireState>::make(rstd::move(pair.get<0>()));
+            WebSocketOptions options;
+            options.receive_messages = usize(1);
+            options.receive_bytes    = usize(fail ? 4 : 1);
+            options.receive_policy   = fail ? ReceivePolicy::Fail : ReceivePolicy::Wait;
+            auto connection =
+                StreamConnection::start(StreamWire { wire.clone() }, Role::Server, options)
+                    .unwrap();
+            auto frame = encode({ Kind::Text, Bytes::copy_from_slice("ab"_str.as_bytes()) },
+                                Role::Client,
+                                Some(Mask { 1, 2, 3, 4 }))
+                             .unwrap();
+            pair.get<1>().push(frame.clone()).unwrap();
+            if (fail) pair.get<1>().push(frame.clone()).unwrap();
+            for (int i {}; i < 4; ++i) co_await rstd::async::yield_now();
+            auto limit = connection.limit_violation();
+            if (connection.terminal() != Some(WebSocketError::Overflow) || limit.is_none() ||
+                limit->kind != (fail ? LimitKind::ReceiveMessages : LimitKind::ReceiveBytes))
+                co_return false;
+            co_await connection.shutdown();
+        }
+        co_return true;
+    };
+    EXPECT_TRUE(runtime.block_on(test()));
 }
