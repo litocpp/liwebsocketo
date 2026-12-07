@@ -104,15 +104,16 @@ private:
     struct Fields {
         liwebsocketo::Session      session;
         Option<WebSocketError>     terminal;
-        Vec<liwebsocketo::Message> incoming;
+        Vec<liwebsocketo::Message, rstd::alloc::SharedAllocator> incoming;
         usize                      bytes {}, retained_bytes {}, retained_messages {};
         Option<LimitViolation>     limit;
         Option<CompletionHandle<WebSocketResult<liwebsocketo::Message>>> receiving;
         bool                                                             message_stream {};
         Option<Send>                                                     sending;
         Option<CompletionHandle<WebSocketResult<empty>>>                 writing, closing;
-        Fields(Role role, const WebSocketOptions& options)
-            : session(role, options.limits, options.close_timeout) {}
+        Fields(Role role, const WebSocketOptions& options, rstd::alloc::SharedAllocator allocator)
+            : session(role, options.limits, options.close_timeout, allocator.clone()),
+              incoming(rstd::move(allocator)) {}
     };
     struct State {
         Transport                 wire;
@@ -123,10 +124,11 @@ private:
               Role                role,
               WebSocketOptions    limits,
               rstd::async::Notify notify,
-              rstd::async::Notify receive_capacity)
+              rstd::async::Notify receive_capacity,
+              rstd::alloc::SharedAllocator allocator)
             : wire(rstd::move(connection)),
               options(limits),
-              fields(role, limits),
+              fields(role, limits, rstd::move(allocator)),
               wake(rstd::move(notify)),
               capacity(rstd::move(receive_capacity)) {}
         void stop(Fields& fields, WebSocketError error) {
@@ -345,8 +347,7 @@ private:
             auto frame = output.take().unwrap();
             while (! frame.bytes.is_empty()) {
                 auto size = frame.bytes.len() < usize(65536) ? frame.bytes.len() : usize(65536);
-                auto chunk =
-                    Bytes::copy_from_slice(slice<u8>::from_raw_parts(frame.bytes.data(), size));
+                auto chunk = frame.bytes.split_to(size);
                 auto written = co_await state->wire.write(rstd::move(chunk));
                 if (written.is_err() || *written != size) {
                     auto fields = state->fields.lock().unwrap();
@@ -355,7 +356,6 @@ private:
                                                  : WebSocketError::Transport);
                     co_return;
                 }
-                frame.bytes.advance(size);
             }
             auto fields = state->fields.lock().unwrap();
             if (fields->terminal.is_some()) co_return;
@@ -399,7 +399,8 @@ public:
     WebSocketConnection(WebSocketConnection&&) noexcept                = default;
     ~WebSocketConnection() { cancel(); }
     static auto
-    prepare(Transport wire, Role role, WebSocketOptions options = {}, Option<String> protocol = {})
+    prepare(Transport wire, Role role, WebSocketOptions options = {}, Option<String> protocol = {},
+            rstd::alloc::SharedAllocator allocator = {})
         -> WebSocketResult<WebSocketConnection> {
         if (options.receive_messages == usize() || options.receive_bytes == usize())
             return Err(WebSocketError::Protocol);
@@ -411,7 +412,8 @@ public:
                                       role,
                                       options,
                                       rstd::move(wake).unwrap(),
-                                      rstd::move(capacity).unwrap());
+                                      rstd::move(capacity).unwrap(),
+                                      rstd::move(allocator));
         return Ok(WebSocketConnection(rstd::move(state), rstd::move(protocol)));
     }
     auto launch(rstd::async::RuntimeHandle runtime) -> WebSocketResult<empty> {
@@ -426,9 +428,10 @@ public:
         return Ok(empty {});
     }
     static auto
-    start(Transport wire, Role role, WebSocketOptions options = {}, Option<String> protocol = {})
+    start(Transport wire, Role role, WebSocketOptions options = {}, Option<String> protocol = {},
+          rstd::alloc::SharedAllocator allocator = {})
         -> WebSocketResult<WebSocketConnection> {
-        auto prepared = prepare(rstd::move(wire), role, options, rstd::move(protocol));
+        auto prepared = prepare(rstd::move(wire), role, options, rstd::move(protocol), rstd::move(allocator));
         if (prepared.is_err()) return prepared;
         auto connection = rstd::move(prepared).unwrap();
         auto f          = connection.tasks_->fields.lock().unwrap();

@@ -31,6 +31,7 @@ struct Outbound {
 class Session {
     Role                        role_;
     Limits                      limits_;
+    rstd::alloc::SharedAllocator allocator_;
     Decoder                     decoder_;
     SessionState                state_ { SessionState::Open };
     Option<MessageError>        protocol_error_;
@@ -56,7 +57,7 @@ class Session {
             }
             mask = Some(key);
         }
-        auto bytes = encode(message, role_, mask, limits_);
+        auto bytes = encode(message, role_, mask, limits_, allocator_.clone());
         if (bytes.is_err()) return Err(SessionError::Protocol);
         if (ticket_ == u64::MAX) {
             fail();
@@ -69,8 +70,10 @@ class Session {
 public:
     explicit Session(Role                 role,
                      Limits               limits        = {},
-                     rstd::time::Duration close_timeout = rstd::time::Duration::from_secs(u64(5)))
-        : role_(role), limits_(limits), decoder_(role, limits), close_timeout_(close_timeout) {}
+                     rstd::time::Duration close_timeout = rstd::time::Duration::from_secs(u64(5)),
+                     rstd::alloc::SharedAllocator allocator = {})
+        : role_(role), limits_(limits), allocator_(rstd::move(allocator)),
+          decoder_(role, limits, allocator_.clone()), close_timeout_(close_timeout) {}
     Session(const Session&)                    = delete;
     auto operator=(const Session&) -> Session& = delete;
     auto state() const -> SessionState { return state_; }
@@ -114,8 +117,7 @@ public:
             if (close_sent_)
                 state_ = SessionState::Closed;
             else if (writing_.is_none() || *writing_ != Kind::Close)
-                close_ = Some(Message {
-                    Kind::Close, rstd::bytes::Bytes::copy_from_slice(message.data.as_slice()) });
+                close_ = Some(Message { Kind::Close, message.data.clone() });
         } else if (state_ == SessionState::Closing && message.kind != Kind::Pong) {
             progress.message = None();
         }

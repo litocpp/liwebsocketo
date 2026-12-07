@@ -31,6 +31,25 @@ TEST(Message, MaskedRoundtripAtEverySplit) {
         EXPECT_TRUE(rest->message->data.as_slice() == original.data.as_slice());
     }
 }
+TEST(Message, PayloadAndWireUseTheSuppliedAllocator) {
+    using rstd::alloc::SharedAllocator;
+    using rstd::alloc::VirtualMemoryAllocator;
+    auto writer = rstd::sync::Arc<VirtualMemoryAllocator>::make();
+    auto reader = rstd::sync::Arc<VirtualMemoryAllocator>::make();
+    auto original = message(Kind::Binary, "shared payload"_str);
+    {
+        auto wire = encode(original, Role::Server, {}, {}, SharedAllocator::make(writer.clone())).unwrap();
+        EXPECT_TRUE(writer->statistics().mapped_bytes > usize());
+        auto payload = [&] {
+            Decoder decoder(Role::Client, {}, SharedAllocator::make(reader.clone()));
+            return decoder.feed(wire.as_slice()).unwrap().message.unwrap().data.clone();
+        }();
+        EXPECT_TRUE(payload.as_slice() == original.data.as_slice());
+        EXPECT_TRUE(reader->statistics().mapped_bytes > usize());
+    }
+    EXPECT_EQ(writer->statistics().mapped_bytes, usize());
+    EXPECT_EQ(reader->statistics().mapped_bytes, usize());
+}
 TEST(Message, FragmentedUtf8WithInterleavedPing) {
     auto    wire = bytes({ 0x01, 0x01, 0xe2, 0x89, 0x01, 0x3f, 0x80, 0x02, 0x82, 0xac });
     Decoder decoder(Role::Client);

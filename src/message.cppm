@@ -77,7 +77,7 @@ class Decoder {
     Option<Kind>           fragmented_;
     Option<MessageError>   failure_;
     Option<LimitViolation> limit_;
-    Vec<u8>                data_, control_;
+    Vec<u8, rstd::alloc::SharedAllocator> data_, control_;
 
     auto fail(MessageError error) -> Result<Progress, MessageError> {
         failure_ = Some(error);
@@ -123,7 +123,8 @@ class Decoder {
     }
 
 public:
-    explicit Decoder(Role role, Limits limits = {}): role_(role), limits_(limits) {}
+    explicit Decoder(Role role, Limits limits = {}, rstd::alloc::SharedAllocator allocator = {})
+        : role_(role), limits_(limits), data_(allocator.clone()), control_(rstd::move(allocator)) {}
     auto limit_violation() const -> Option<LimitViolation> { return limit_; }
     auto feed(slice<u8> input) -> Result<Progress, MessageError> {
         if (failure_.is_some()) return Err(*failure_);
@@ -169,7 +170,8 @@ public:
                 return fail(MessageError::Utf8);
             if (kind == Kind::Close && ! valid_close(destination.as_slice()))
                 return fail(MessageError::Close);
-            auto bytes = rstd::bytes::Bytes::copy_from_slice(destination.as_slice());
+            auto bytes = destination.is_empty() ? rstd::bytes::Bytes {} :
+                rstd::bytes::Bytes::copy_from_slice_in(destination.as_slice(), destination.allocator().clone());
             destination.clear();
             if (opcode_ < 8) fragmented_ = None();
             if (kind == Kind::Close) {
@@ -200,7 +202,8 @@ auto validate_message(const Message& message, Limits limits = {}) -> Result<empt
 }
 
 // Client masking keys must be unpredictable and fresh for each frame.
-auto encode(const Message& message, Role role, Option<Mask> mask = {}, Limits limits = {})
+auto encode(const Message& message, Role role, Option<Mask> mask = {}, Limits limits = {},
+            rstd::alloc::SharedAllocator allocator = {})
     -> Result<rstd::bytes::Bytes, MessageError> {
     if ((role == Role::Client) != mask.is_some()) return Err(MessageError::Mask);
     auto valid = validate_message(message, limits);
@@ -211,7 +214,7 @@ auto encode(const Message& message, Role role, Option<Mask> mask = {}, Limits li
                       : message.kind == Kind::Close  ? 8
                       : message.kind == Kind::Ping   ? 9
                                                      : 10;
-    Vec<u8>  wire;
+    Vec<u8, rstd::alloc::SharedAllocator> wire(rstd::move(allocator));
     wire.push(u8(128 | opcode));
     auto     size = bytes.len().to_primitive();
     unsigned flag = mask.is_some() ? 128 : 0;
@@ -228,6 +231,6 @@ auto encode(const Message& message, Role role, Option<Mask> mask = {}, Limits li
         wire.push(u8(value));
         ++at;
     }
-    return Ok(rstd::bytes::Bytes::copy_from_slice(wire.as_slice()));
+    return Ok(rstd::bytes::Bytes::from_vec(rstd::move(wire)));
 }
 } // namespace liwebsocketo
