@@ -37,7 +37,7 @@ struct WebSocketOptions {
     bool                 retain_received {};
     rstd::time::Duration close_timeout { rstd::time::Duration::from_secs(u64(5)) };
 };
-// Transport provides cancellable read/write coroutines and cancel().
+// Transport supports an overlapping read, write and cancellation.
 template<class Transport>
 class WebSocketConnection {
     struct TaskFields {
@@ -116,7 +116,7 @@ private:
               incoming(rstd::move(allocator)) {}
     };
     struct State {
-        Transport                 wire;
+        mutable Transport         wire;
         WebSocketOptions          options;
         rstd::sync::Mutex<Fields> fields;
         rstd::async::Notify       wake, capacity;
@@ -131,7 +131,7 @@ private:
               fields(role, limits, rstd::move(allocator)),
               wake(rstd::move(notify)),
               capacity(rstd::move(receive_capacity)) {}
-        void stop(Fields& fields, WebSocketError error) {
+        void stop(Fields& fields, WebSocketError error) const {
             if (fields.terminal.is_some()) return;
             fields.terminal = Some(error);
             fields.session.fail();
@@ -416,7 +416,7 @@ public:
                                       rstd::move(allocator));
         return Ok(WebSocketConnection(rstd::move(state), rstd::move(protocol)));
     }
-    auto launch(rstd::async::RuntimeHandle runtime) -> WebSocketResult<empty> {
+    auto launch(rstd::async::RuntimeHandle runtime) const -> WebSocketResult<empty> {
         if (state_->fields.lock().unwrap()->terminal.is_some()) return Err(WebSocketError::Closed);
         auto f = tasks_->fields.lock().unwrap();
         if (f->stopped) return Err(WebSocketError::Closed);
@@ -469,7 +469,7 @@ public:
         f->retained_messages = {};
         (void)state_->capacity.notifier().notify();
     }
-    auto send(liwebsocketo::Message message) -> Completion<WebSocketResult<empty>> {
+    auto send(liwebsocketo::Message message) const -> Completion<WebSocketResult<empty>> {
         auto fields = state_->fields.lock().unwrap();
         if (fields->terminal.is_some()) return rejected<empty>(*fields->terminal);
         if (fields->session.state() != liwebsocketo::SessionState::Open)
@@ -484,7 +484,7 @@ public:
         (void)state_->wake.notifier().notify();
         return rstd::move(pair.get<0>());
     }
-    auto receive() -> Completion<WebSocketResult<liwebsocketo::Message>> {
+    auto receive() const -> Completion<WebSocketResult<liwebsocketo::Message>> {
         return receive_from(state_, false);
     }
     auto has_receiver() const -> bool {
@@ -558,7 +558,7 @@ public:
         fields->message_stream = true;
         return Ok(MessageStream(state_.clone()));
     }
-    auto close(Bytes payload = {}) -> Completion<WebSocketResult<empty>> {
+    auto close(Bytes payload = {}) const -> Completion<WebSocketResult<empty>> {
         auto fields = state_->fields.lock().unwrap();
         if (fields->terminal.is_some()) return rejected<empty>(*fields->terminal);
         if (fields->closing.is_some()) return rejected<empty>(WebSocketError::Busy);
@@ -572,12 +572,12 @@ public:
         (void)state_->wake.notifier().notify();
         return rstd::move(pair.get<0>());
     }
-    void cancel() {
+    void cancel() const {
         if (! state_) return;
         auto fields = state_->fields.lock().unwrap();
         state_->stop(*fields, WebSocketError::Cancelled);
     }
-    auto shutdown() -> coro<void> {
+    auto shutdown() const -> coro<void> {
         cancel();
         stop_tasks(tasks_);
         return join_tasks(tasks_.clone());
