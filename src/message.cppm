@@ -61,15 +61,13 @@ auto valid_close(slice<u8> bytes) -> bool {
     if (! ((code >= 1000 && code <= 1014 && code != 1004 && code != 1005 && code != 1006) ||
            (code >= 3000 && code <= 4999)))
         return false;
-    return rstd::str_::from_utf8(
-               slice<u8>::from_raw_parts(bytes.as_raw_ptr() + 2, bytes.len() - usize(2)))
-        .is_ok();
+    return rstd::str_::from_utf8(bytes.subslice(usize(2), bytes.len() - usize(2))).is_ok();
 }
 
 class Decoder {
     Role                   role_;
     Limits                 limits_;
-    rstd::uint8_t          header_[14] {};
+    array<rstd::uint8_t, 14>              header_ {};
     unsigned               have_ {}, need_ { 2 }, opcode_ {};
     bool                   fin_ {}, masked_ {}, payload_ {}, closed_ {};
     rstd::uint64_t         length_ {}, read_ {};
@@ -86,18 +84,18 @@ class Decoder {
         return Err(error);
     }
     auto start() -> Option<MessageError> {
-        fin_    = (header_[0] & 128) != 0;
-        opcode_ = header_[0] & 15;
-        masked_ = (header_[1] & 128) != 0;
-        if ((header_[0] & 112) != 0 || ! (opcode_ == 0 || opcode_ == 1 || opcode_ == 2 ||
-                                          opcode_ == 8 || opcode_ == 9 || opcode_ == 10))
+        fin_    = (header_[usize(0)] & 128) != 0;
+        opcode_ = header_[usize(0)] & 15;
+        masked_ = (header_[usize(1)] & 128) != 0;
+        if ((header_[usize(0)] & 112) != 0 || ! (opcode_ == 0 || opcode_ == 1 || opcode_ == 2 ||
+                                                 opcode_ == 8 || opcode_ == 9 || opcode_ == 10))
             return Some(MessageError::Header);
         if (masked_ != (role_ == Role::Server)) return Some(MessageError::Mask);
-        unsigned code = header_[1] & 127, extra = code == 126 ? 2 : code == 127 ? 8 : 0;
+        unsigned code = header_[usize(1)] & 127, extra = code == 126 ? 2 : code == 127 ? 8 : 0;
         length_ = extra ? 0 : code;
-        for (unsigned i = 0; i < extra; ++i) length_ = (length_ << 8) | header_[2 + i];
+        for (unsigned i = 0; i < extra; ++i) length_ = (length_ << 8) | header_[usize(2 + i)];
         if ((code == 126 && length_ < 126) ||
-            (code == 127 && (length_ < 65536 || (header_[2] & 128))))
+            (code == 127 && (length_ < 65536 || (header_[usize(2)] & 128))))
             return Some(MessageError::Length);
         if (opcode_ >= 8 && (! fin_ || length_ > 125)) return Some(MessageError::Header);
         if (length_ > limits_.frame_bytes.to_primitive()) {
@@ -133,14 +131,14 @@ public:
         for (;;) {
             if (! payload_) {
                 while (have_ < need_ && used < input.len()) {
-                    header_[have_++] = input[used++].to_primitive();
+                    header_[usize(have_++)] = input[used++].to_primitive();
                     if (have_ == 2) {
-                        unsigned code = header_[1] & 127;
+                        unsigned code = header_[usize(1)] & 127;
                         need_         = 2 +
                                         (code == 126   ? 2
                                          : code == 127 ? 8
                                                        : 0) +
-                                        ((header_[1] & 128) ? 4 : 0);
+                                        ((header_[usize(1)] & 128) ? 4 : 0);
                     }
                 }
                 if (have_ < need_) return Ok(Progress { used, None() });
@@ -150,7 +148,7 @@ public:
             auto& destination = opcode_ >= 8 ? control_ : data_;
             while (read_ < length_ && used < input.len()) {
                 auto value = input[used++].to_primitive();
-                if (masked_) value ^= header_[mask_at_ + (read_ % 4)];
+                if (masked_) value ^= header_[usize(mask_at_ + (read_ % 4))];
                 destination.push(u8(value));
                 ++read_;
             }
