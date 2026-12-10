@@ -29,18 +29,18 @@ struct Outbound {
 // Single-owner protocol state; the transport retains Outbound until write
 // completion.
 class Session {
-    Role                        role_;
-    Limits                      limits_;
+    Role                         role_;
+    Limits                       limits_;
     rstd::alloc::SharedAllocator allocator_;
-    Decoder                     decoder_;
-    SessionState                state_ { SessionState::Open };
-    Option<MessageError>        protocol_error_;
-    Option<Message>             pong_, close_;
-    Option<Kind>                writing_;
-    u64                         ticket_ {};
-    bool                        close_sent_ {}, close_received_ {};
-    Option<rstd::time::Instant> closing_since_;
-    rstd::time::Duration        close_timeout_;
+    Decoder                      decoder_;
+    SessionState                 state_ { SessionState::Open };
+    Option<MessageError>         protocol_error_;
+    Option<Message>              pong_, close_;
+    Option<Kind>                 writing_;
+    u64                          ticket_ {};
+    bool                         close_sent_ {}, close_received_ {};
+    Option<rstd::time::Instant>  closing_since_;
+    rstd::time::Duration         close_timeout_;
 
     void closing() {
         state_ = SessionState::Closing;
@@ -72,8 +72,11 @@ public:
                      Limits               limits        = {},
                      rstd::time::Duration close_timeout = rstd::time::Duration::from_secs(u64(5)),
                      rstd::alloc::SharedAllocator allocator = {})
-        : role_(role), limits_(limits), allocator_(rstd::move(allocator)),
-          decoder_(role, limits, allocator_.clone()), close_timeout_(close_timeout) {}
+        : role_(role),
+          limits_(limits),
+          allocator_(rstd::move(allocator)),
+          decoder_(role, limits, allocator_.clone()),
+          close_timeout_(close_timeout) {}
     Session(const Session&)                    = delete;
     auto operator=(const Session&) -> Session& = delete;
     auto state() const -> SessionState { return state_; }

@@ -65,16 +65,16 @@ auto valid_close(slice<u8> bytes) -> bool {
 }
 
 class Decoder {
-    Role                   role_;
-    Limits                 limits_;
+    Role                                  role_;
+    Limits                                limits_;
     array<rstd::uint8_t, 14>              header_ {};
-    unsigned               have_ {}, need_ { 2 }, opcode_ {};
-    bool                   fin_ {}, masked_ {}, payload_ {}, closed_ {};
-    rstd::uint64_t         length_ {}, read_ {};
-    unsigned               mask_at_ {};
-    Option<Kind>           fragmented_;
-    Option<MessageError>   failure_;
-    Option<LimitViolation> limit_;
+    unsigned                              have_ {}, need_ { 2 }, opcode_ {};
+    bool                                  fin_ {}, masked_ {}, payload_ {}, closed_ {};
+    rstd::uint64_t                        length_ {}, read_ {};
+    unsigned                              mask_at_ {};
+    Option<Kind>                          fragmented_;
+    Option<MessageError>                  failure_;
+    Option<LimitViolation>                limit_;
     Vec<u8, rstd::alloc::SharedAllocator> data_, control_;
 
     auto fail(MessageError error) -> Result<Progress, MessageError> {
@@ -168,8 +168,10 @@ public:
                 return fail(MessageError::Utf8);
             if (kind == Kind::Close && ! valid_close(destination.as_slice()))
                 return fail(MessageError::Close);
-            auto bytes = destination.is_empty() ? rstd::bytes::Bytes {} :
-                rstd::bytes::Bytes::copy_from_slice_in(destination.as_slice(), destination.allocator().clone());
+            auto bytes = destination.is_empty()
+                             ? rstd::bytes::Bytes {}
+                             : rstd::bytes::Bytes::copy_from_slice_in(
+                                   destination.as_slice(), destination.allocator().clone());
             destination.clear();
             if (opcode_ < 8) fragmented_ = None();
             if (kind == Kind::Close) {
@@ -200,18 +202,21 @@ auto validate_message(const Message& message, Limits limits = {}) -> Result<empt
 }
 
 // Client masking keys must be unpredictable and fresh for each frame.
-auto encode(const Message& message, Role role, Option<Mask> mask = {}, Limits limits = {},
+auto encode(const Message&               message,
+            Role                         role,
+            Option<Mask>                 mask      = {},
+            Limits                       limits    = {},
             rstd::alloc::SharedAllocator allocator = {})
     -> Result<rstd::bytes::Bytes, MessageError> {
     if ((role == Role::Client) != mask.is_some()) return Err(MessageError::Mask);
     auto valid = validate_message(message, limits);
     if (valid.is_err()) return Err(valid.unwrap_err());
-    auto     bytes  = message.data.as_slice();
-    unsigned opcode = message.kind == Kind::Text     ? 1
-                      : message.kind == Kind::Binary ? 2
-                      : message.kind == Kind::Close  ? 8
-                      : message.kind == Kind::Ping   ? 9
-                                                     : 10;
+    auto                                  bytes  = message.data.as_slice();
+    unsigned                              opcode = message.kind == Kind::Text     ? 1
+                                                   : message.kind == Kind::Binary ? 2
+                                                   : message.kind == Kind::Close  ? 8
+                                                   : message.kind == Kind::Ping   ? 9
+                                                                                  : 10;
     Vec<u8, rstd::alloc::SharedAllocator> wire(rstd::move(allocator));
     wire.push(u8(128 | opcode));
     auto     size = bytes.len().to_primitive();

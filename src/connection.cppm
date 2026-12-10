@@ -102,11 +102,11 @@ private:
         CompletionHandle<WebSocketResult<empty>> completion;
     };
     struct Fields {
-        liwebsocketo::Session      session;
-        Option<WebSocketError>     terminal;
+        liwebsocketo::Session                                    session;
+        Option<WebSocketError>                                   terminal;
         Vec<liwebsocketo::Message, rstd::alloc::SharedAllocator> incoming;
-        usize                      bytes {}, retained_bytes {}, retained_messages {};
-        Option<LimitViolation>     limit;
+        usize                  bytes {}, retained_bytes {}, retained_messages {};
+        Option<LimitViolation> limit;
         Option<CompletionHandle<WebSocketResult<liwebsocketo::Message>>> receiving;
         bool                                                             message_stream {};
         Option<Send>                                                     sending;
@@ -120,11 +120,11 @@ private:
         WebSocketOptions          options;
         rstd::sync::Mutex<Fields> fields;
         rstd::async::Notify       wake, capacity;
-        State(Transport           connection,
-              Role                role,
-              WebSocketOptions    limits,
-              rstd::async::Notify notify,
-              rstd::async::Notify receive_capacity,
+        State(Transport                    connection,
+              Role                         role,
+              WebSocketOptions             limits,
+              rstd::async::Notify          notify,
+              rstd::async::Notify          receive_capacity,
               rstd::alloc::SharedAllocator allocator)
             : wire(rstd::move(connection)),
               options(limits),
@@ -346,8 +346,8 @@ private:
             }
             auto frame = output.take().unwrap();
             while (! frame.bytes.is_empty()) {
-                auto size = frame.bytes.len() < usize(65536) ? frame.bytes.len() : usize(65536);
-                auto chunk = frame.bytes.split_to(size);
+                auto size    = frame.bytes.len() < usize(65536) ? frame.bytes.len() : usize(65536);
+                auto chunk   = frame.bytes.split_to(size);
                 auto written = co_await state->wire.write(rstd::move(chunk));
                 if (written.is_err() || *written != size) {
                     auto fields = state->fields.lock().unwrap();
@@ -398,9 +398,11 @@ public:
     auto operator=(const WebSocketConnection&) -> WebSocketConnection& = delete;
     WebSocketConnection(WebSocketConnection&&) noexcept                = default;
     ~WebSocketConnection() { cancel(); }
-    static auto
-    prepare(Transport wire, Role role, WebSocketOptions options = {}, Option<String> protocol = {},
-            rstd::alloc::SharedAllocator allocator = {})
+    static auto prepare(Transport                    wire,
+                        Role                         role,
+                        WebSocketOptions             options   = {},
+                        Option<String>               protocol  = {},
+                        rstd::alloc::SharedAllocator allocator = {})
         -> WebSocketResult<WebSocketConnection> {
         if (options.receive_messages == usize() || options.receive_bytes == usize())
             return Err(WebSocketError::Protocol);
@@ -427,11 +429,14 @@ public:
         f->tasks.push(runtime.spawn(timer_loop(state_.clone())));
         return Ok(empty {});
     }
-    static auto
-    start(Transport wire, Role role, WebSocketOptions options = {}, Option<String> protocol = {},
-          rstd::alloc::SharedAllocator allocator = {})
+    static auto start(Transport                    wire,
+                      Role                         role,
+                      WebSocketOptions             options   = {},
+                      Option<String>               protocol  = {},
+                      rstd::alloc::SharedAllocator allocator = {})
         -> WebSocketResult<WebSocketConnection> {
-        auto prepared = prepare(rstd::move(wire), role, options, rstd::move(protocol), rstd::move(allocator));
+        auto prepared =
+            prepare(rstd::move(wire), role, options, rstd::move(protocol), rstd::move(allocator));
         if (prepared.is_err()) return prepared;
         auto connection = rstd::move(prepared).unwrap();
         auto f          = connection.tasks_->fields.lock().unwrap();

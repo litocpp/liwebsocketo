@@ -34,11 +34,12 @@ TEST(Message, MaskedRoundtripAtEverySplit) {
 TEST(Message, PayloadAndWireUseTheSuppliedAllocator) {
     using rstd::alloc::SharedAllocator;
     using rstd::alloc::VirtualMemoryAllocator;
-    auto writer = rstd::sync::Arc<VirtualMemoryAllocator>::make();
-    auto reader = rstd::sync::Arc<VirtualMemoryAllocator>::make();
+    auto writer   = rstd::sync::Arc<VirtualMemoryAllocator>::make();
+    auto reader   = rstd::sync::Arc<VirtualMemoryAllocator>::make();
     auto original = message(Kind::Binary, "shared payload"_str);
     {
-        auto wire = encode(original, Role::Server, {}, {}, SharedAllocator::make(writer.clone())).unwrap();
+        auto wire =
+            encode(original, Role::Server, {}, {}, SharedAllocator::make(writer.clone())).unwrap();
         EXPECT_TRUE(writer->statistics().mapped_bytes > usize());
         auto payload = [&] {
             Decoder decoder(Role::Client, {}, SharedAllocator::make(reader.clone()));
