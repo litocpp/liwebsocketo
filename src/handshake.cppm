@@ -81,7 +81,7 @@ class ServerHandshake {
 public:
     static auto parse(const lihttpto::RequestHead& head, Option<ref<str>> protocol = {})
         -> Result<ServerHandshake, HandshakeError> {
-        if (head.line.method.as_str() != "GET"_str ||
+        if (head.line.method != lihttpto::KnownMethod::Get ||
             head.line.version != lihttpto::Version::Http11)
             return Err(HandshakeError::Request());
         auto version = head.headers.get_unique_text("sec-websocket-version"_str);
@@ -177,7 +177,7 @@ public:
         if (! joined.is_empty())
             headers.add("Sec-WebSocket-Protocol"_str, joined.as_str()).unwrap();
         auto request = lihttpto::UpgradeRequest::make(
-            lihttpto::Method::parse("GET"_str).unwrap(),
+            lihttpto::Method(lihttpto::KnownMethod::Get),
             target,
             host,
             lihttpto::UpgradeProtocol::make("websocket"_str).unwrap(),
